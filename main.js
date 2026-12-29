@@ -1,227 +1,344 @@
 /// <reference path="./.dy/dy.d.ts" />
-
-import { Vector3 } from 'three';
-import { createFeed } from './scenes/feed.js';
-import { createView } from './view.js';
+import * as T from 'three';
+import { pointerToCanvasUV } from './pointer-coordinates.js';
+import { ClawCore } from './src/claw-core.js';
+import { createHudOverlay } from './src/hud.js';
+import { createState } from './src/state.js';
+import { playSfx, startBgm, pauseAll, resumeAll, disposeAudio } from './src/audio-player.js';
+import { createFeedScene } from './scenes/feed.js';
 
 const ready = dy.deferFeedReady();
-const requestDetail = () => dy.enterDetail();
 if (typeof dy.setPreferredFramesPerSecond === 'function') dy.setPreferredFramesPerSecond(60);
-const canvas = document.getElementById('game');
-const view = createView(canvas);
-const state = { placed: new Set() };
-const point = new Vector3();
+
+const canvasEl = document.getElementById('game');
+const renderer = new T.WebGLRenderer({
+  canvas: canvasEl,
+  antialias: false,
+  powerPreference: 'high-performance',
+  alpha: false,
+});
+const getDpr = () => Math.min(window.devicePixelRatio || 1, 1.25);
+renderer.setPixelRatio(getDpr());
+renderer.autoClear = false;
+
+const scene3d = new T.Scene();
+const camera3d = new T.PerspectiveCamera(41, 9 / 16, 0.08, 55);
+const hud = createHudOverlay();
 
 let snapshot = null;
 let safeAreaSub = null;
-let wanted;
-let active;
+let wanted = 'feed';
+let activeScene = null;
 let activeName = '';
-let detail;
-let detailRequest;
-let loadFailed = false;
-let loadProgress = 0;
+let detailScene = null;
+let detailPromise = null;
 let readySent = false;
-let detailPreloaded = false;
 let paused = true;
-let last = performance.now();
-let animationTime = last / 1000;
+let disposed = false;
+let enteringDetail = false;
 let frameId = null;
+let lastNow = performance.now();
+let hudDirty = true;
 
-function prefetchDetailIfFeed() {
-  if (detailPreloaded || paused || activeName !== 'feed' || wanted !== 'feed') return;
-  detailPreloaded = true;
-  loadDetailModule().catch((error) => {
-    detailPreloaded = false;
-    console.warn('[光球归位] 详情分包预加载失败', error);
-  });
+function requestHud() {
+  hudDirty = true;
 }
 
-function caption() {
-  if (activeName === wanted) return active.message();
-  if (loadFailed) return '详情加载失败 · 点此重试';
-  return `正在加载详情 · ${Math.round(loadProgress * 100)}%`;
-}
+const store = createState(() => requestHud());
 
-function refreshHud(options) {
-  if (paused) return;
-  const progress = activeName !== wanted && !loadFailed ? loadProgress : null;
-  const entry = requestDetail && wanted === 'feed' && activeName === 'feed' ? active.detailEntry : null;
-  view.drawHud(wanted === activeName ? active.label : '同色归位', caption(), { ...options, progress, entry });
-}
+const PHASE_TEXT = {
+  ready: '点任意娃娃直接抓 · 闪金光更稳',
+  lower: '抓爪下降中...',
+  close: '收紧抓爪...',
+  lift: '正在提起...',
+  carry: '运往取偶口...',
+  release: '松爪掉落...',
+  return: '回位中...',
+};
 
-const feed = createFeed(state, refreshHud);
+const CALLOUT_TEXT = {
+  perfect: '闪金时机! 抓力加成',
+  power: '满格强力保底已激活!',
+  orb: '震荡波爆发! 道具各+1',
+  magnet: '磁吸锁爪! 金属/闪光稳抓',
+  sweep: '推拨横扫! 冲向取偶口',
+  close: '差一毫米! 再试一次',
+  win: '一爪入魂!',
+};
 
-function layout({ deferHud = false } = {}) {
-  active?.cancel?.();
-  view.layout(snapshot, wanted);
-  if (!deferHud) refreshHud({ immediate: true });
-}
+const core = new ClawCore({
+  renderer,
+  scene: scene3d,
+  camera: camera3d,
+  casual: true,
+  mode: 'night',
+  onPhase: (p) => {
+    store.state.statusText = PHASE_TEXT[p] || PHASE_TEXT.ready;
+    store.state.statusKind = p;
+    requestHud();
+  },
+  onSound: (s) => {
+    playSfx(s);
+  },
+  onCallout: (kind) => {
+    const text = CALLOUT_TEXT[kind];
+    if (!text) return;
+    store.state.callout = { text, kind, until: Date.now() + 2100 };
+    requestHud();
+  },
+  onOrb: () => {
+    store.recordOrb();
+    store.state.callout = { text: CALLOUT_TEXT.orb, kind: 'orb', until: Date.now() + 2300 };
+    playSfx('orb');
+    requestHud();
+  },
+  onTarget: (d, strong, shiny) => {
+    store.state.aimed = d;
+    store.state.aimedStrong = !!strong;
+    store.state.aimedShiny = !!shiny;
+    requestHud();
+  },
+  onCatch: (d, info = {}) => {
+    if (!d) {
+      store.recordMiss();
+      store.state.statusText = '差一点! 保底能量+1';
+      playSfx('miss');
+      requestHud();
+      return;
+    }
+    const { first, setNow } = store.recordCatch(d, !!info.shiny);
+    store.state.statusText = setNow
+      ? `集齐本机全部8款!`
+      : first
+        ? `新解锁 ${d.zh}! 已存云图鉴`
+        : `抓到 ${d.zh}! 收藏+1`;
+    playSfx('win');
+    requestHud();
+  },
+});
 
-function unmountActive() {
-  const prev = active;
-  if (!prev) return;
-  prev.cancel?.();
-  prev.unmount?.();
-  view.scene.remove(prev.group);
-  // 切离详情场景时触发平台级场景临时资源清理，避免反复切页累积缓存。
-  if (prev === detail && typeof dy !== 'undefined') {
-    dy.disposePlatform?.({ sceneOnly: true });
+function doDrop() {
+  if (!core || core.phase !== 'ready') return false;
+  const st = store.state;
+  const used = st.clawMode;
+  if (used === 'magnet' && st.tools.magnet > 0) st.tools.magnet--;
+  else if (used === 'sweep' && st.tools.sweep > 0) st.tools.sweep--;
+  core.setClawMode(used);
+  core.luck = Math.min(5, st.misses) * 0.06;
+  core.pityActive = st.misses >= 5;
+  st.plays++;
+  playSfx('coin');
+  const ok = core.start();
+  if (!ok) {
+    if (used === 'magnet') st.tools.magnet++;
+    if (used === 'sweep') st.tools.sweep++;
+  } else if (used !== 'normal') {
+    st.clawMode = 'normal';
   }
-  active = null;
-  activeName = '';
+  requestHud();
+  return ok;
 }
 
-function mount(scene) {
-  if (active === scene) return;
-  unmountActive();
-  active = scene;
-  activeName = wanted;
-  view.scene.add(scene.group);
-  active.mount?.();
-  refreshHud({ immediate: true });
+function switchMachine(idx) {
+  if (!core || core.phase !== 'ready' || idx === core.index) return false;
+  store.state.machine = idx;
+  store.scheduleSave();
+  core.setTheme(idx);
+  playSfx('tick');
+  requestHud();
+  return true;
 }
 
-// CLI 在动态导入前加载 detail 分包，并复用已发起的请求。
-function loadDetailModule() {
-  return import('./scenes/detail.js');
+const ctxApp = {
+  core,
+  hud,
+  store,
+  audio: { playSfx, startBgm, pauseAll, resumeAll },
+  getSnapshot: () => snapshot,
+  requestHud,
+  doDrop,
+  switchMachine,
+};
+
+const feedScene = createFeedScene(ctxApp);
+
+function applyViewport() {
+  const w = Math.max(1, window.innerWidth || 390);
+  const h = Math.max(1, window.innerHeight || 844);
+  const dpr = getDpr();
+  renderer.setPixelRatio(dpr);
+  renderer.setSize(w, h, false);
+  core.setViewport(w, h);
+  hud.setSize(w, h, dpr);
+  activeScene?.recompute?.();
+  requestHud();
+}
+
+function mountScene(nextScene, name) {
+  if (activeScene === nextScene && activeName === name) return;
+  activeScene?.unmount?.();
+  activeScene = nextScene;
+  activeName = name;
+  activeScene.mount?.();
+  requestHud();
 }
 
 function syncScene() {
   if (wanted === 'feed') {
-    mount(feed);
+    mountScene(feedScene, 'feed');
     return;
   }
-  if (detail) {
-    mount(detail);
+  if (detailScene) {
+    mountScene(detailScene, 'detail');
     return;
   }
-  // 切入详情但分包尚未就绪时立即卸载旧 Feed，避免在详情新尺寸下把旧 Feed 画面拉伸渲染出来。
-  if (active && activeName !== wanted) {
-    unmountActive();
-  }
-  loadProgress = Math.max(loadProgress, 0.15);
-  refreshHud({ immediate: true });
-  if (!paused) view.render();
-  if (detail || detailRequest || loadFailed) return;
-
-  detailRequest = loadDetailModule()
-    .then((module) => {
-      loadProgress = 0.65;
-      refreshHud({ immediate: true });
-      return module.createDetail(state, refreshHud);
+  if (detailPromise) return;
+  detailPromise = import('./scenes/detail.js')
+    .then((mod) => {
+      detailScene = mod.createDetailScene(ctxApp);
+      if (wanted === 'detail' && !disposed) mountScene(detailScene, 'detail');
     })
-    .then((scene) => {
-      loadProgress = 1;
-      detail = scene;
-    })
-    .catch((error) => {
-      console.warn('[光球归位] 详情加载失败', error);
-      loadFailed = wanted === 'detail';
+    .catch((err) => {
+      console.warn('[claw] 详情分包加载失败', err);
     })
     .finally(() => {
-      detailRequest = null;
-      if (wanted === 'detail') syncScene();
+      detailPromise = null;
     });
 }
 
-let enteringDetail = false;
-for (const type of ['click', 'pointerdown', 'pointermove', 'pointerup', 'pointercancel']) {
-  canvas.addEventListener(type, (event) => {
-    if (paused) return;
-    const { inside, footer, entryHit } = view.input(event, point);
-    if (wanted === 'detail' && loadFailed && (type === 'click' || type === 'pointerup') && footer) {
-      loadFailed = false;
-      syncScene();
-      return;
-    }
-    if (activeName !== wanted || (type === 'click' && !inside)) return;
-    const action = active.input(type, point, event, inside, wanted === 'feed' ? entryHit : footer);
-    if (wanted === 'feed' && action === 'enter-detail' && requestDetail && !enteringDetail) {
-      enteringDetail = true;
-      requestDetail().catch((error) => {
-        console.warn('[光球归位] 进入详情失败', error);
-      }).finally(() => {
-        enteringDetail = false;
-      });
-    }
-  });
-}
-
-safeAreaSub = dy.watchSafeArea((next) => {
-  snapshot = next;
-  if (wanted) layout();
-});
-dy.onLifecycleChange((state) => {
-  const wasPaused = paused;
-  paused = !state.visible;
-  const next = state.scene ?? 'feed';
-  const sceneChanged = next !== wanted;
-  if (sceneChanged) {
-    wanted = next;
-    loadFailed = false;
-    loadProgress = 0;
+function renderFrame() {
+  if (activeScene) {
+    hud.draw(activeScene.hudKey(), activeScene.drawHud);
+    hudDirty = false;
   }
-  if (paused) {
-    active?.cancel?.();
-    if (frameId !== null) cancelAnimationFrame(frameId);
-    frameId = null;
-    return;
-  }
-  if (wasPaused) last = performance.now();
-  if (sceneChanged || activeName !== wanted) {
-    // syncScene()/mount() 会立即刷新 HUD，这里先更新几何，避免冷启/切页连续重绘两次 HUD
-    layout({ deferHud: true });
-    syncScene();
-  } else if (wasPaused) {
-    refreshHud({ immediate: true });
-  }
-  if (readySent && state.type === 'show') setTimeout(prefetchDetailIfFeed, 0);
-  scheduleFrame();
-});
-window.addEventListener('resize', () => {
-  if (!safeAreaSub?.supportsChanges) snapshot = dy.refreshSafeArea();
-  if (wanted) layout();
-});
-
-async function loadFont() {
-  const path = 'fonts/NotoSansSC-Subset.ttf';
-  let family = dy.loadFont?.(path);
-  if (!family && typeof FontFace === 'function' && document.fonts) {
-    const face = await new FontFace('OrbUI', 'url(' + path + ')').load();
-    document.fonts.add(face);
-    family = face.family;
-  }
-  if (family) {
-    view.setFont(JSON.stringify(family) + ', sans-serif');
-    refreshHud({ immediate: true });
-  }
+  renderer.clear();
+  renderer.render(scene3d, camera3d);
+  renderer.clearDepth();
+  renderer.render(hud.scene, hud.camera);
 }
 
 function scheduleFrame() {
-  if (!paused && frameId === null) frameId = requestAnimationFrame(frame);
+  if (!paused && !disposed && frameId === null) {
+    frameId = requestAnimationFrame(frame);
+  }
 }
 
 function frame(now) {
   frameId = null;
-  if (paused) return;
-  const elapsed = Math.max(0, (now - last) / 1000);
-  last = now;
-  animationTime += elapsed;
-  active?.update?.(animationTime, Math.min(0.05, elapsed));
-  view.render();
-  if (!readySent && active && activeName === wanted) {
+  if (paused || disposed) return;
+  const dt = Math.min(0.05, Math.max(0.001, (now - lastNow) / 1000));
+  lastNow = now;
+  activeScene?.update?.(dt);
+  core.step(dt);
+  if (hudDirty || activeScene) renderFrame();
+  if (!readySent && activeScene && activeName === wanted) {
     readySent = true;
     ready();
     setTimeout(() => {
-      loadFont().catch((error) => console.warn('[font] 中文字体加载失败', error));
-      prefetchDetailIfFeed();
+      loadFont().catch(() => {});
+      store.initArchive();
+      if (wanted === 'feed' && !detailScene && !detailPromise) {
+        detailPromise = import('./scenes/detail.js')
+          .then((mod) => { detailScene = mod.createDetailScene(ctxApp); })
+          .catch(() => {})
+          .finally(() => { detailPromise = null; });
+      }
     }, 0);
   }
   scheduleFrame();
 }
 
-let disposed = false;
+async function loadFont() {
+  const path = 'fonts/NotoSansSC-Subset.ttf';
+  let family = dy.loadFont?.(path);
+  if (!family && typeof FontFace === 'function' && document.fonts) {
+    const face = await new FontFace('ClawFont', `url(${path})`).load();
+    document.fonts.add(face);
+    family = face.family;
+  }
+  if (family) {
+    hud.setFont(`${JSON.stringify(family)}, sans-serif`);
+    requestHud();
+  }
+}
+
+// Unified pointer forwarding using template pointer-coordinates.js
+for (const type of ['click', 'pointerdown', 'pointermove', 'pointerup', 'pointercancel']) {
+  canvasEl.addEventListener(type, (e) => {
+    if (paused || disposed || !activeScene) return;
+    if (type === 'pointerdown') startBgm();
+    const uv = pointerToCanvasUV(e, canvasEl);
+    if (!uv) return;
+    const result = activeScene.onPointer(type, uv, e);
+    if (wanted === 'feed' && result === 'enter-detail' && !enteringDetail) {
+      enteringDetail = true;
+      dy.enterDetail()
+        .catch((err) => console.warn('[claw] 进入详情失败', err))
+        .finally(() => { enteringDetail = false; });
+    }
+  });
+}
+
+// Initialize cabinet immediately with Machine 01
+core.setTheme(0);
+applyViewport();
+
+safeAreaSub = dy.watchSafeArea((next) => {
+  snapshot = next;
+  activeScene?.recompute?.();
+  hud.invalidate();
+  requestHud();
+});
+
+dy.onLifecycleChange((s) => {
+  const wasPaused = paused;
+  paused = !s.visible;
+  const next = s.scene ?? 'feed';
+  const changed = next !== wanted;
+  wanted = next;
+  if (paused) {
+    pauseAll();
+    store.flushSave();
+    if (frameId !== null) {
+      cancelAnimationFrame(frameId);
+      frameId = null;
+    }
+    return;
+  }
+  if (wasPaused) {
+    lastNow = performance.now();
+    resumeAll();
+  }
+  if (changed || activeName !== wanted) {
+    applyViewport();
+    syncScene();
+  }
+  renderFrame();
+  scheduleFrame();
+});
+
+window.addEventListener('resize', () => {
+  if (!safeAreaSub?.supportsChanges && typeof dy.refreshSafeArea === 'function') {
+    snapshot = dy.refreshSafeArea();
+  }
+  applyViewport();
+});
+
+canvasEl.addEventListener('webglcontextlost', (e) => {
+  e.preventDefault();
+  paused = true;
+  if (frameId !== null) {
+    cancelAnimationFrame(frameId);
+    frameId = null;
+  }
+});
+canvasEl.addEventListener('webglcontextrestored', () => {
+  if (disposed) return;
+  paused = false;
+  lastNow = performance.now();
+  hud.invalidate();
+  scheduleFrame();
+});
 
 function dispose() {
   if (disposed) return;
@@ -231,29 +348,28 @@ function dispose() {
     frameId = null;
   }
   paused = true;
-  safeAreaSub?.unsubscribe();
-  safeAreaSub = null;
-  active?.cancel?.();
-  active?.unmount?.();
-  if (detail) {
-    view.scene.remove(detail.group);
-    detail.dispose?.();
-    detail = null;
-  }
-  view.scene.remove(feed.group);
-  feed.dispose?.();
-  view.dispose?.();
+  safeAreaSub?.unsubscribe?.();
+  activeScene?.unmount?.();
+  store.flushSave();
+  store.dispose();
+  disposeAudio();
+  core.dispose();
+  hud.dispose();
+  renderer.dispose();
   if (typeof dy !== 'undefined') dy.disposePlatform?.({ sceneOnly: false });
 }
-// 切后台/切页隐藏只暂停不销毁；pagehide 仅在非 bfcache 真正卸载页面时释放 WebGLRenderer。
-window.addEventListener('pagehide', (event) => {
-  if (event && event.persisted) return;
+
+window.addEventListener('pagehide', (e) => {
+  if (e && e.persisted) return;
   dispose();
 });
-window.addEventListener('pageshow', (event) => {
-  if (!event || !event.persisted || disposed) return;
+window.addEventListener('pageshow', (e) => {
+  if (!e || !e.persisted || disposed) return;
   paused = false;
-  last = performance.now();
-  refreshHud({ immediate: true });
+  lastNow = performance.now();
+  hud.invalidate();
   scheduleFrame();
 });
+
+// Kick off Feed BGM immediately where permitted
+startBgm();
