@@ -1,189 +1,360 @@
-import { Group } from 'three';
-import { makeOrb, makeRing } from '../stage.js';
+// Feed scene (推荐沉浸流): single-tap ONLY, zero drag/long-press/double-tap/popups/toasts.
+import { themes, TOTAL } from '../src/catalog.js';
+import { MACHINE_TRAITS } from '../src/claw-core.js';
+import { resolveSafeRegions, centeredBand, isPointInteractive } from '../safe-layout.js';
+import { fillRound, drawClawIcon, drawStarIcon, drawGridIcon, drawChevron, getPortrait, fitText as drawFittedText } from '../src/hud.js';
 
-function freezeStatic(root) {
-  if (typeof dy !== 'undefined' && typeof dy?.platform?.freezeStaticHierarchy === 'function') {
-    dy.platform.freezeStaticHierarchy(root);
-    return;
-  }
-  root.updateMatrixWorld(true);
-  root.traverse((obj) => {
-    if (obj.userData && obj.userData.dynamic) return;
-    obj.matrixAutoUpdate = false;
-    obj.updateMatrix();
-  });
-}
+const TRAIT_SHORT = {
+  lowg: '低重力',
+  glide: '顺滑滑轨',
+  metal: '金属台',
+};
 
-function disposeGroup(root) {
-  if (typeof dy !== 'undefined' && typeof dy?.platform?.disposeHierarchy === 'function') {
-    dy.platform.disposeHierarchy(root);
-    return;
-  }
-  root.traverse((obj) => {
-    obj.geometry?.dispose?.();
-    const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
-    for (const mat of materials) {
-      if (!mat) continue;
-      for (const key of ['map', 'alphaMap', 'aoMap', 'bumpMap', 'emissiveMap', 'envMap', 'lightMap', 'metalnessMap', 'normalMap', 'roughnessMap']) {
-        mat[key]?.dispose?.();
-      }
-      mat.dispose?.();
-    }
-  });
-}
-
-export function createFeed(state, refreshHud) {
-  const group = new Group();
-  const orb = makeOrb('#6685fa');
-  const outer = makeRing(2.39, 0.017, '#8ca6e3', 0.62);
-  const middle = makeRing(1.88, 0.012, '#4568c8', 0.28);
-  const inner = makeRing(1.26, 0.015, '#4568c8', 0.30);
-  outer.scale.y = 0.80;
-  middle.scale.y = 0.77;
-  inner.scale.y = 0.77;
-  group.add(outer, middle, inner, orb);
-  // 外环与中环全程静止，冻结矩阵省每帧更新；内环、主光球与卫星每帧动态缩放/公转，保留 matrixAutoUpdate。
-  freezeStatic(outer);
-  freezeStatic(middle);
-
-  const [core, orbit] = orb.children;
-  if (core?.material?.emissive) {
-    core.material.emissive.set('#6685fa');
-    core.material.emissiveIntensity = 0;
-  }
-
-  const satellites = ['#f39738', '#25aa91', '#7056e3'].map((color) => {
-    const satellite = makeOrb(color);
-    satellite.scale.setScalar(0.29);
-    group.add(satellite);
-    return satellite;
-  });
-  let pulse = 0;
-  let pressGlow = 0;
-  let tapped = false;
+export function createFeedScene(ctxApp) {
+  let pressedId = '';
+  let pressTimer = null;
+  let regions = null;
   let press = null;
-  let lastPointerTapAt = -Infinity;
-  const TAP_SLOP = 22;
-  const TAP_TIME = 750;
-  const detailEntry = {
-    get pressed() { return press?.entry && !press.moved; },
-    draw(ctx, rect, font, fitText) {
-      // 示例仅演示接入。成品请按游戏主题自由设计按钮外观与更有吸引力的文案（不要照抄占位矩形与「进入详情」），复用 rect 热区。
-      const { x, y, width, height } = rect;
-      ctx.fillStyle = this.pressed ? '#193262' : '#4568c8';
-      ctx.fillRect(x, y, width, height);
-      ctx.strokeStyle = '#b4c7ff';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(x + 2, y + 2, width - 4, height - 4);
-      ctx.fillStyle = '#ffffff';
-      fitText(ctx, '进入详情', x + width / 2, y + height / 2, Math.max(24, width - 12), Math.max(18, height - 8), {
-        fontSize: 18,
-        minFontSize: 13,
-        fontWeight: '700',
-        fontFamily: font,
-        lineHeight: 1.15,
-        maxLines: 2,
-      });
-    },
-  };
+  let lastPointerTapAt = 0;
 
-  function triggerTap() {
-    pressGlow = 0;
-    pulse = 1;
-    const wasTapped = tapped;
-    tapped = true;
-    // 文案首次切换时再重绘 HUD 纹理，避免重复点击反复上传整张 720×1560 CanvasTexture。
-    if (!wasTapped) refreshHud();
+  const TAP_SLOP = 18;
+  const TAP_TIME = 1200;
+
+  function recompute() {
+    const { w, h } = ctxApp.hud.getSize();
+    regions = resolveSafeRegions({ left: 0, top: 0, right: w, bottom: h }, ctxApp.getSnapshot(), 'feed');
+  }
+
+  function mount() {
+    ctxApp.core.resetView();
+    ctxApp.core.setDragging(false);
+    ctxApp.core.setClawMode('normal');
+    press = null;
+    recompute();
+    ctxApp.hud.invalidate();
+  }
+
+  function unmount() {
+    if (pressTimer) {
+      clearTimeout(pressTimer);
+      pressTimer = null;
+    }
+    pressedId = '';
+    press = null;
+  }
+
+  function flashButton(id) {
+    pressedId = id;
+    ctxApp.requestHud();
+    if (pressTimer) clearTimeout(pressTimer);
+    pressTimer = setTimeout(() => {
+      pressTimer = null;
+      pressedId = '';
+      ctxApp.requestHud();
+    }, 150);
+  }
+
+  function hudKey() {
+    const st = ctxApp.store.state;
+    const lc = st.lastCatch && Date.now() - st.lastCatch.at < 4500 ? st.lastCatch.toy.id : '';
+    const co = st.callout && Date.now() < st.callout.until ? st.callout.text : '';
+    const aimed = st.aimed ? st.aimed.id : '';
+    return [
+      'feed',
+      ctxApp.core.index ?? 0,
+      ctxApp.core.phase,
+      ctxApp.store.ownedCount(),
+      st.statusText,
+      st.aimedStrong ? 1 : 0,
+      aimed,
+      lc,
+      co,
+      pressedId,
+      Math.round(ctxApp.hud.getSize().w),
+      Math.round(ctxApp.hud.getSize().h),
+    ].join('|');
+  }
+
+  function drawHud(ctx, { w, h, font, hitboxes }) {
+    if (!regions) recompute();
+    const st = ctxApp.store.state;
+    const mIdx = ctxApp.core.index ?? 0;
+    const theme = themes[mIdx];
+    const trait = MACHINE_TRAITS[mIdx];
+    const owned = ctxApp.store.ownedCount();
+    const s = regions.safe;
+
+    // 1. Top centered header bar (machine title + collection pill)
+    const topY = Math.max(12, s.top);
+    const barH = 38;
+    const topBand = centeredBand(topY, topY + barH, regions, ctxApp.getSnapshot(), 'feed');
+    const barW = Math.min(310, Math.max(210, topBand.width - 6));
+    const barX = (w - barW) / 2;
+
+    fillRound(ctx, barX, topY, barW, barH, barH / 2, 'rgba(255,255,255,0.92)', 'rgba(24,24,27,0.10)', 1);
+    // Sunshine logo dot
+    ctx.fillStyle = '#FFE14D';
+    ctx.beginPath();
+    ctx.arc(barX + 19, topY + barH / 2, 12, 0, Math.PI * 2);
+    ctx.fill();
+    drawClawIcon(ctx, barX + 19, topY + barH / 2, 15, '#18181B');
+
+    const titleText = `0${mIdx + 1} · ${theme[1]}`;
+    ctx.textBaseline = 'middle';
+    drawFittedText(ctx, titleText, barX + 38 + (barW - 122) / 2, topY + barH / 2 + 0.5, barW - 126, 22, {
+      fontFamily: font,
+      fontWeight: '700',
+      maxSize: 15,
+      minSize: 11,
+      color: '#18181B',
+      align: 'center',
+    });
+
+    // Dex count badge inside header right
+    const badgeW = 76;
+    const badgeX = barX + barW - badgeW - 6;
+    fillRound(ctx, badgeX, topY + 6, badgeW, 26, 13, '#F4F5F7');
+    drawStarIcon(ctx, badgeX + 13, topY + barH / 2, 5.5, '#D97706');
+    drawFittedText(ctx, `${owned}/${TOTAL}`, badgeX + 22 + (badgeW - 26) / 2, topY + barH / 2 + 0.5, badgeW - 28, 18, {
+      fontFamily: font,
+      fontWeight: '700',
+      maxSize: 12,
+      minSize: 10,
+      color: '#18181B',
+      align: 'center',
+    });
+
+    // 2. Inline status / catch feedback pill directly under top bar (ZERO popup / modal!)
+    const pillY = topY + barH + 8;
+    const pillH = 30;
+    const showCatch = st.lastCatch && Date.now() - st.lastCatch.at < 4500;
+    const showCallout = st.callout && Date.now() < st.callout.until;
+    let infoText = st.statusText;
+    let pillBg = 'rgba(255,255,255,0.88)';
+    let pillBorder = 'rgba(24,24,27,0.08)';
+    let pillColor = '#3F3F46';
+
+    if (showCatch) {
+      const c = st.lastCatch;
+      infoText = `${c.shiny ? '闪光 ' : ''}抓到 ${c.toy.zh}！已存云图鉴`;
+      pillBg = 'rgba(255,244,180,0.96)';
+      pillBorder = 'rgba(217,119,6,0.55)';
+      pillColor = '#78350F';
+    } else if (showCallout) {
+      infoText = st.callout.text;
+      pillBg = 'rgba(255,237,160,0.95)';
+      pillBorder = 'rgba(217,119,6,0.45)';
+      pillColor = '#78350F';
+    } else if (trait && ctxApp.core.phase === 'ready') {
+      infoText = `${TRAIT_SHORT[trait.id]}台 · 点任意娃娃直接抓`;
+    }
+
+    const pillBand = centeredBand(pillY, pillY + pillH, regions, ctxApp.getSnapshot(), 'feed');
+    const pillW = Math.min(280, Math.max(180, pillBand.width - 10));
+    const pillX = (w - pillW) / 2;
+    fillRound(ctx, pillX, pillY, pillW, pillH, 15, pillBg, pillBorder, 1);
+
+    if (showCatch) {
+      const pImg = getPortrait(st.lastCatch.toy.image, () => {
+        ctxApp.hud.invalidate();
+        ctxApp.requestHud();
+      });
+      if (pImg) ctx.drawImage(pImg, pillX + 6, pillY + 3, 24, 24);
+      drawFittedText(ctx, infoText, pillX + 34 + (pillW - 42) / 2, pillY + pillH / 2 + 0.5, pillW - 46, 20, {
+        fontFamily: font,
+        fontWeight: '700',
+        maxSize: 12.5,
+        minSize: 10,
+        color: pillColor,
+        align: 'center',
+      });
+    } else {
+      drawFittedText(ctx, infoText, w / 2, pillY + pillH / 2 + 0.5, pillW - 22, 20, {
+        fontFamily: font,
+        fontWeight: '600',
+        maxSize: 12,
+        minSize: 10,
+        color: pillColor,
+        align: 'center',
+      });
+    }
+
+    // 3. Bottom centered controls inside safe area (clear hierarchy: Primary Tap + Distinct Self-Drawn Detail Entry)
+    const bottomLimit = Math.min(h - 24, s.bottom - 10);
+    const entryH = 48; // >= 88px at 720w design coord
+    const dropH = 54;
+    const gap = 12;
+
+    const entryY = bottomLimit - entryH;
+    const dropY = entryY - gap - dropH;
+
+    const dropBand = centeredBand(dropY, dropY + dropH, regions, ctxApp.getSnapshot(), 'feed');
+    const btnW = Math.min(248, Math.max(176, dropBand.width - 14));
+    const dropX = (w - btnW) / 2;
+    const isBusy = ctxApp.core.phase !== 'ready';
+    const dropPress = pressedId === 'feed-drop' ? 2 : 0;
+
+    // Primary Feed tap button (Sunshine Yellow Pop Mart style)
+    if (!isBusy) {
+      fillRound(ctx, dropX, dropY + 4, btnW, dropH, dropH / 2, '#D9A700');
+    }
+    fillRound(
+      ctx,
+      dropX,
+      dropY + dropPress,
+      btnW,
+      dropH,
+      dropH / 2,
+      isBusy ? '#E4E4E7' : ctxApp.core.perfectReady ? '#FFE875' : '#FFE14D',
+      isBusy ? 'rgba(24,24,27,0.10)' : '#E0B200',
+      1.5
+    );
+    drawClawIcon(ctx, dropX + btnW * 0.25, dropY + dropPress + dropH / 2, 22, isBusy ? '#71717A' : '#18181B');
+    const dropLabel = isBusy ? '抓取中...' : '下爪试抓';
+    drawFittedText(ctx, dropLabel, w / 2 + 12, dropY + dropPress + dropH / 2 + 0.5, btnW - 64, 28, {
+      fontFamily: font,
+      fontWeight: '800',
+      maxSize: 18,
+      minSize: 14,
+      color: isBusy ? '#71717A' : '#18181B',
+      align: 'center',
+    });
+    hitboxes.push({ id: 'feed-drop', x: dropX, y: dropY, w: btnW, h: dropH, action: 'drop' });
+
+    // Distinct self-drawn Detail entry button (Charcoal + Champagne Gold border — clear visual separation from primary action!)
+    const entryBand = centeredBand(entryY, entryY + entryH, regions, ctxApp.getSnapshot(), 'feed');
+    const entryW = Math.min(260, Math.max(186, entryBand.width - 10));
+    const entryX = (w - entryW) / 2;
+    const entryPress = pressedId === 'feed-detail' ? 2 : 0;
+
+    fillRound(
+      ctx,
+      entryX,
+      entryY + entryPress,
+      entryW,
+      entryH,
+      entryH / 2,
+      'rgba(24,21,19,0.92)',
+      '#E6C26E',
+      1.6
+    );
+    drawGridIcon(ctx, entryX + 26, entryY + entryPress + entryH / 2, 18, '#FFE17D');
+    drawFittedText(ctx, '进入完整娃娃店 · 9台72款', w / 2 + 2, entryY + entryPress + entryH / 2 + 0.5, entryW - 68, 22, {
+      fontFamily: font,
+      fontWeight: '700',
+      maxSize: 14,
+      minSize: 11,
+      color: '#FFF7E0',
+      align: 'center',
+    });
+    drawChevron(ctx, entryX + entryW - 22, entryY + entryPress + entryH / 2, 14, 'right', '#E6C26E');
+    hitboxes.push({ id: 'feed-detail', x: entryX, y: entryY, w: entryW, h: entryH, action: 'enter-detail' });
+  }
+
+  // Feed ONLY allows independent single tap (pointerdown/move/up guard + deduped click fallback; zero drag/long-press/double-tap)
+  function activateTapAt(uv) {
+    const hit = ctxApp.hud.hitTestUV(uv);
+    if (hit) {
+      flashButton(hit.id);
+      if (hit.action === 'enter-detail') {
+        ctxApp.audio.playSfx('tick');
+        return 'enter-detail';
+      }
+      if (hit.action === 'drop') {
+        ctxApp.doDrop();
+        return 'drop';
+      }
+    }
+
+    // Single tap directly on a 3D plush or Shock Orb aims & drops immediately!
+    if (!regions) recompute();
+    const { w, h } = ctxApp.hud.getSize();
+    const pt = { x: uv.x * w, y: uv.y * h };
+    if (isPointInteractive(pt, regions, ctxApp.getSnapshot(), 'feed')) {
+      if (ctxApp.core.phase === 'ready') {
+        const hitToy = ctxApp.core.pointAimUV(uv);
+        if (hitToy) {
+          ctxApp.doDrop();
+          return 'tap-plush';
+        }
+      }
+    }
+    return null;
+  }
+
+  function onPointer(type, uv, e) {
+    if (!uv) return null;
+    const { w, h } = ctxApp.hud.getSize();
+    const px = Number.isFinite(e?.clientX) ? e.clientX : uv.x * w;
+    const py = Number.isFinite(e?.clientY) ? e.clientY : uv.y * h;
+    const now = Date.now();
+    const pid = e?.pointerId ?? 0;
+
+    if (type === 'pointerdown') {
+      if (!press || now - press.time > TAP_TIME) {
+        const hit = ctxApp.hud.hitTestUV(uv);
+        press = { id: pid, x: px, y: py, time: now, moved: false };
+        if (hit) {
+          pressedId = hit.id;
+          ctxApp.requestHud();
+        }
+      }
+      return null;
+    }
+
+    if (type === 'pointermove') {
+      if (press && pid === press.id && !press.moved) {
+        if (Math.hypot(px - press.x, py - press.y) > TAP_SLOP) {
+          press.moved = true;
+          if (pressedId) {
+            pressedId = '';
+            ctxApp.requestHud();
+          }
+        }
+      }
+      return null;
+    }
+
+    if (type === 'pointercancel') {
+      if (press && pid === press.id) {
+        press = null;
+        if (pressedId) {
+          pressedId = '';
+          ctxApp.requestHud();
+        }
+      }
+      return null;
+    }
+
+    if (type === 'pointerup') {
+      if (!press || pid !== press.id) return null;
+      const validTap = !press.moved && now - press.time <= TAP_TIME;
+      press = null;
+      if (pressedId) {
+        pressedId = '';
+        ctxApp.requestHud();
+      }
+      if (!validTap) return null;
+      lastPointerTapAt = now;
+      return activateTapAt(uv);
+    }
+
+    if (type === 'click') {
+      if (now - lastPointerTapAt <= 150) return null;
+      return activateTapAt(uv);
+    }
+
+    return null;
   }
 
   return {
-    group,
-    detailEntry,
-    label: '轻触点亮',
-    message() {
-      if (state.placed.size) return `已归位 ${state.placed.size} / 3 · 可从详情继续`;
-      return tapped ? '光球已点亮 · 进入详情试试归位' : '点一下光球 · 进入详情解锁归位';
-    },
-    cancel() {
-      press = null;
-      pressGlow = 0;
-    },
-    dispose() {
-      press = null;
-      pressGlow = 0;
-      disposeGroup(group);
-    },
-    update(time, elapsed) {
-      const pressed = Boolean(press && press.hit && !press.moved);
-      pulse = Math.max(0, pulse - elapsed * 1.8);
-      pressGlow = pressed ? 1 : Math.max(0, pressGlow - elapsed * 8);
-      const glow = Math.max(pressGlow, pulse);
-      orb.scale.setScalar(1.42 - pressGlow * 0.12 + pulse * 0.22);
-      orb.rotation.z = time * 0.42;
-      orb.position.y = Math.sin(time * 1.6) * 0.28;
-      if (core?.material?.emissive) {
-        core.material.emissiveIntensity = Math.max(pressGlow * 0.42, pulse * 0.55);
-      }
-      if (orbit?.material) {
-        orbit.material.opacity = 0.62 + glow * 0.36;
-        orbit.scale.setScalar(1 + glow * 0.1);
-      }
-      inner.material.opacity = 0.30 + Math.max(pressGlow * 0.42, pulse * 0.55);
-      const innerScale = 1 + pressGlow * 0.08 + pulse * 0.14;
-      inner.scale.set(innerScale, 0.77 * innerScale, 1);
-      const step = 2 * Math.PI / satellites.length;
-      for (let i = 0; i < satellites.length; i++) {
-        const angle = time * 0.56 + i * step;
-        satellites[i].position.set(Math.cos(angle) * 2.39, Math.sin(angle) * 1.91, 0.18);
-      }
-    },
-    input(type, point, event, inside, entryHit) {
-      if (type === 'pointerdown') {
-        if (inside && (!press || event.timeStamp - press.time > TAP_TIME)) {
-          const hit = !entryHit && point.distanceTo(orb.position) <= 1.28;
-          press = {
-            id: event.pointerId,
-            x: event.clientX,
-            y: event.clientY,
-            time: event.timeStamp,
-            moved: false,
-            hit,
-            entry: entryHit,
-          };
-          // 按下命中光球瞬间立刻亮起并压紧，不等待真机延迟的 pointerup 才有视觉反馈；
-          // 真正点亮状态仍待 pointerup 确认，避免上下滑翻页误触发。
-          if (hit) pressGlow = 1;
-          if (entryHit) refreshHud({ immediate: true });
-        }
-        return;
-      }
-      if (type === 'pointermove' || type === 'pointerup' || type === 'pointercancel') {
-        if (!press || event.pointerId !== press.id) return;
-        if (!press.moved && Math.hypot(event.clientX - press.x, event.clientY - press.y) > TAP_SLOP) {
-          press.moved = true;
-          if (press.entry) refreshHud({ immediate: true });
-        }
-        if (press.entry) {
-          const activate = type === 'pointerup' && entryHit && !press.moved && event.timeStamp - press.time <= TAP_TIME;
-          if (type === 'pointerup' || type === 'pointercancel') {
-            press = null;
-            refreshHud({ immediate: true });
-          }
-          if (activate) return 'enter-detail';
-          return;
-        }
-        if (type === 'pointerup' && !press.moved && event.timeStamp - press.time <= TAP_TIME &&
-            inside && !entryHit && (press.hit || point.distanceTo(orb.position) <= 1.28)) {
-          lastPointerTapAt = event.timeStamp;
-          triggerTap();
-        }
-        if (type === 'pointerup' || type === 'pointercancel') press = null;
-        return;
-      }
-      // 兜底兼容纯合成 click 派发；若刚由 pointerup 触发则不重复计次。
-      if (type === 'click' && inside && !entryHit && event.timeStamp - lastPointerTapAt > 120 && point.distanceTo(orb.position) <= 1.28) {
-        triggerTap();
-      }
-    },
+    name: 'feed',
+    mount,
+    unmount,
+    recompute,
+    hudKey,
+    drawHud,
+    onPointer,
+    update: () => {},
   };
 }
